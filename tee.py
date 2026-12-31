@@ -1,10 +1,14 @@
 import argparse
+import gzip
 import hashlib
 import math
 import os
 import re
+import shutil
 import struct
 import subprocess
+import tempfile
+import uuid
 
 
 def calcEntropy(data):
@@ -50,6 +54,16 @@ def encodeBranch(srcVa, dstVa):
     if imm26 < -(1 << 25) or imm26 >= (1 << 25):
         raise ValueError(f"branch range 0x{srcVa:x} 0x{dstVa:x}")
     return struct.pack("<I", 0x14000000 | (imm26 & 0x03FFFFFF))
+
+
+def encodeBl(srcVa, dstVa):
+    delta = dstVa - srcVa
+    if (delta & 3) != 0:
+        raise ValueError(f"unaligned bl 0x{srcVa:x} 0x{dstVa:x}")
+    imm26 = delta >> 2
+    if imm26 < -(1 << 25) or imm26 >= (1 << 25):
+        raise ValueError(f"bl range 0x{srcVa:x} 0x{dstVa:x}")
+    return struct.pack("<I", 0x94000000 | (imm26 & 0x03FFFFFF))
 
 
 def isCmpRegs(insn):
@@ -248,9 +262,18 @@ def parseSmcRange(token):
     return v, v
 
 
+def parseUuidToken(token, lineNo):
+    cleaned = token.replace("-", "").lower()
+    if not re.fullmatch(r"[0-9a-f]{32}", cleaned):
+        raise ValueError(f"bad uuid line {lineNo}")
+    return uuid.UUID(hex=cleaned).hex
+
+
 def loadPolicy(policyPath):
     defaultAction = "allow"
     rules = []
+    denyTas = []
+    seenTas = set()
     with open(policyPath, "r", encoding="utf-8") as f:
         for lineNo, raw in enumerate(f, 1):
             line = raw.strip()
@@ -263,9 +286,14 @@ def loadPolicy(policyPath):
             elif op in ("allow", "deny") and len(parts) >= 2:
                 lo, hi = parseSmcRange(parts[1])
                 rules.append((lineNo, op, lo, hi))
+            elif op == "denyTa" and len(parts) == 2:
+                uhex = parseUuidToken(parts[1], lineNo)
+                if uhex not in seenTas:
+                    seenTas.add(uhex)
+                    denyTas.append(uhex)
             else:
                 raise ValueError(f"bad policy line {lineNo}")
-    return defaultAction, rules
+    return defaultAction, rules, denyTas
 
 
 def evalPolicy(smc, defaultAction, rules):
@@ -292,6 +320,523 @@ def coalescePatches(records):
             curAddr, curBytes = addr, data
     merged.append((curAddr, curBytes))
     return merged
+
+
+def findTool(tcRoot, name):
+    direct = shutil.which(name)
+    if direct:
+        return direct
+    root = tcRoot or os.environ.get("TC_ROOT", "")
+    if root and os.path.isdir(root):
+        matches = []
+        for dirPath, _, files in os.walk(root):
+            if name in files:
+                full = os.path.join(dirPath, name)
+                if os.access(full, os.X_OK):
+                    matches.append(full)
+        if matches:
+            matches.sort()
+            return matches[0]
+    raise ValueError(f"missing tool {name}")
+
+
+def findMkimgEntry(raw, name):
+    target = name.encode("ascii")
+    off = 0
+    while off + 0x200 <= len(raw):
+        magic, dsize = struct.unpack_from("<II", raw, off)
+        if magic != 0x58881688:
+            break
+        entryName = raw[off + 8:off + 40].split(b"\x00", 1)[0]
+        if entryName == target:
+            if off + 0x200 + dsize > len(raw):
+                raise ValueError(f"truncated mkimg {name}")
+            return off, dsize
+        off = (off + 0x200 + dsize + 0xF) & ~0xF
+    raise ValueError(f"missing mkimg {name}")
+
+
+def extractSbootAndSoter(raw):
+    teeOff, teeSize = findMkimgEntry(raw, "tee")
+    hdrOff = teeOff + 0x200
+    if raw[hdrOff:hdrOff + 8] != b"EET KTM ":
+        raise ValueError("bad tee hdr")
+    hdrSize = struct.unpack_from("<I", raw, hdrOff + 8)[0]
+    payloadSize = struct.unpack_from("<I", raw, hdrOff + 0x14)[0]
+    if hdrSize < 0x40 or hdrSize + payloadSize > teeSize:
+        raise ValueError("bad tee bounds")
+    sbootCode = raw[hdrOff + hdrSize:hdrOff + hdrSize + payloadSize]
+
+    marker = b"\xc2\x88\x5d\x8d\x00\x00\x00\x00"
+    hits = []
+    pos = 0
+    while True:
+        idx = sbootCode.find(marker, pos)
+        if idx < 0:
+            break
+        hits.append(idx)
+        pos = idx + 1
+    if len(hits) != 1:
+        raise ValueError(f"bad soter marker count={len(hits)}")
+    metaRel = hits[0]
+    compSize = struct.unpack_from("<I", sbootCode, metaRel + 8)[0]
+    gzRel = metaRel + 16
+    if gzRel + compSize > len(sbootCode) or sbootCode[gzRel:gzRel + 3] != b"\x1f\x8b\x08":
+        raise ValueError("bad soter gzip")
+    soterImg = gzip.decompress(sbootCode[gzRel:gzRel + compSize])
+    return sbootCode, metaRel, soterImg
+
+
+def findNopCave(blob, endOff, minBytes):
+    nop = b"\x1f\x20\x03\xd5"
+    bestOff = -1
+    bestLen = 0
+    i = 0
+    limit = endOff & ~3
+    while i < limit:
+        if blob[i:i + 4] == nop:
+            j = i + 4
+            while j < limit and blob[j:j + 4] == nop:
+                j += 4
+            if (j - i) > bestLen:
+                bestOff = i
+                bestLen = j - i
+            i = j
+        else:
+            i += 4
+    if bestLen < minBytes:
+        raise ValueError(f"cave small {bestLen}")
+    return bestOff, bestLen
+
+
+def findAdrpAddRefs(blob, targetOff):
+    hits = []
+    regs = {}
+    for off in range(0, len(blob) - 3, 4):
+        insn = struct.unpack_from("<I", blob, off)[0]
+        if (insn & 0x9F000000) == 0x90000000:
+            rd = insn & 0x1F
+            imm = (((insn >> 5) & 0x7FFFF) << 2) | ((insn >> 29) & 3)
+            regs[rd] = (off, (off & ~0xFFF) + (sext(imm, 21) << 12))
+        elif (insn & 0xFFC00000) == 0x91000000:
+            rn = (insn >> 5) & 0x1F
+            imm12 = (insn >> 10) & 0xFFF
+            prev = regs.get(rn)
+            if prev and 0 < (off - prev[0]) <= 24:
+                if prev[1] + imm12 == targetOff:
+                    hits.append(off)
+    return hits
+
+
+def findSbootHookSite(sbootCode, metaRel):
+    errIdx = sbootCode.find(b"Error: Uncompress ISEE failed!")
+    if errIdx < 0 or errIdx >= metaRel:
+        raise ValueError("missing sboot anchor")
+    refs = findAdrpAddRefs(sbootCode[:metaRel], errIdx)
+    if len(refs) != 1:
+        raise ValueError(f"bad sboot ref count={len(refs)}")
+    matches = []
+    scanStart = refs[0]
+    scanEnd = min(metaRel - 8, scanStart + 0x80)
+    for off in range(scanStart, scanEnd, 4):
+        w0, w1 = struct.unpack_from("<II", sbootCode, off)
+        if w0 == 0xAA1403E0 and (w1 & 0xFC000000) == 0x94000000:
+            hookRel = off + 4
+            targetRel = hookRel + (sext(w1 & 0x03FFFFFF, 26) << 2)
+            if 0 <= targetRel < metaRel:
+                matches.append((hookRel, targetRel))
+    if len(matches) != 1:
+        raise ValueError(f"bad sboot hook count={len(matches)}")
+    return matches[0]
+
+
+def findSoterModule(soterImg, targetName):
+    cnt, tblOff, imgSz = struct.unpack_from("<III", soterImg, 0x14)
+    if imgSz != len(soterImg) or tblOff + cnt * 16 > len(soterImg):
+        raise ValueError("bad soter table")
+    rawTarget = targetName.encode("ascii")
+    for i in range(cnt):
+        st, en, nm, _ = struct.unpack_from("<IIII", soterImg, tblOff + i * 16)
+        if en > len(soterImg) or st >= en or nm >= len(soterImg):
+            raise ValueError("bad soter entry")
+        endNm = soterImg.index(b"\x00", nm)
+        if soterImg[nm:endNm] == rawTarget:
+            return st, soterImg[st:en]
+    raise ValueError(f"missing module {targetName}")
+
+
+def parseElf32Sections(elf):
+    if len(elf) < 52 or elf[:4] != b"\x7fELF" or elf[4] != 1 or elf[5] != 1:
+        raise ValueError("bad elf32")
+    eMach = struct.unpack_from("<H", elf, 18)[0]
+    if eMach != 40:
+        raise ValueError("bad elf arch")
+    shOff = struct.unpack_from("<I", elf, 32)[0]
+    shEnt, shNum, shStr = struct.unpack_from("<HHH", elf, 46)
+    if shEnt < 40 or shOff + shNum * shEnt > len(elf) or shStr >= shNum:
+        raise ValueError("bad shdrs")
+    shdrs = [struct.unpack_from("<IIIIIIIIII", elf, shOff + i * shEnt) for i in range(shNum)]
+    strOff = shdrs[shStr][4]
+    out = {}
+    for sh in shdrs:
+        endNm = elf.index(b"\x00", strOff + sh[0])
+        nm = elf[strOff + sh[0]:endNm].decode("ascii", "replace")
+        out[nm] = (sh[3], sh[4], sh[5])
+    return out
+
+
+def findArm32MovRefs(text, textVa, targetVa):
+    hits = []
+    movw = {}
+    for off in range(0, len(text) - 3, 4):
+        insn = struct.unpack_from("<I", text, off)[0]
+        va = textVa + off
+        rd = (insn >> 12) & 0xF
+        imm16 = ((insn >> 4) & 0xF000) | (insn & 0xFFF)
+        if (insn & 0x0FF00000) == 0x03000000:
+            movw[rd] = (va, imm16)
+        elif (insn & 0x0FF00000) == 0x03400000:
+            prev = movw.get(rd)
+            if prev and 0 < (va - prev[0]) <= 24:
+                if ((imm16 << 16) | prev[1]) == targetVa:
+                    hits.append(va)
+    return hits
+
+
+def decodeArm32Bl(va, insn):
+    if (insn & 0x0F000000) == 0x0B000000:
+        return (va + 8 + (sext(insn & 0x00FFFFFF, 24) << 2)) & 0xFFFFFFFF
+    return None
+
+
+def findUtsmGates(utsm):
+    secs = parseElf32Sections(utsm)
+    if ".text" not in secs or ".rodata" not in secs:
+        raise ValueError("missing elf sections")
+    textVa, textOff, textSz = secs[".text"]
+    roVa, roOff, roSz = secs[".rodata"]
+    text = utsm[textOff:textOff + textSz]
+    ro = utsm[roOff:roOff + roSz]
+    vaToOff = textVa - textOff
+
+    def findRoStr(needle):
+        idx = ro.find(needle)
+        if idx < 0 or ro.find(needle, idx + 1) >= 0:
+            raise ValueError("bad rodata anchor")
+        return roVa + idx
+
+    wlMsgVa = findRoStr(b"TA whitelist verify enable.")
+    blStrVa = findRoStr(b"verify_blacklist\x00")
+    wlStrVa = findRoStr(b"verify_whitelist\x00")
+
+    refs = findArm32MovRefs(text, textVa, wlMsgVa)
+    if len(refs) != 1:
+        raise ValueError(f"bad wl ref count={len(refs)}")
+    refVa = refs[0]
+    refIdx = (refVa - textVa) // 4
+
+    isWlVa = None
+    isWlCallVa = None
+    for idx in range(refIdx - 1, max(-1, refIdx - 16), -1):
+        va = textVa + idx * 4
+        tgt = decodeArm32Bl(va, struct.unpack_from("<I", text, idx * 4)[0])
+        if tgt is not None and textVa <= tgt < textVa + textSz:
+            isWlVa = tgt
+            isWlCallVa = va
+            break
+    if isWlVa is None:
+        raise ValueError("missing wl flag fn")
+
+    verifyWlVa = None
+    for idx in range(refIdx + 1, min(len(text) // 4, refIdx + 16)):
+        va = textVa + idx * 4
+        tgt = decodeArm32Bl(va, struct.unpack_from("<I", text, idx * 4)[0])
+        if tgt is not None and textVa <= tgt < textVa + textSz:
+            verifyWlVa = tgt
+            break
+    if verifyWlVa is None:
+        raise ValueError("missing wl fn")
+
+    blCallIdx = (isWlCallVa - textVa) // 4
+    verifyBlVa = None
+    blStrWord = struct.pack("<I", blStrVa)
+    for idx in range(blCallIdx - 1, max(-1, blCallIdx - 48), -1):
+        va = textVa + idx * 4
+        tgt = decodeArm32Bl(va, struct.unpack_from("<I", text, idx * 4)[0])
+        if tgt is not None and textVa <= tgt < verifyWlVa:
+            tOff = tgt - vaToOff
+            scanEnd = min(verifyWlVa - vaToOff, tOff + 0x140)
+            if blStrWord in utsm[tOff:scanEnd]:
+                verifyBlVa = tgt
+                break
+    if verifyBlVa is None:
+        raise ValueError("missing bl fn")
+
+    wlOff = verifyWlVa - vaToOff
+    wlLimit = min(len(utsm), wlOff + 0x180)
+    wlEnd = wlLimit
+    for off in range(wlOff + 4, wlLimit - 3, 4):
+        w = struct.unpack_from("<I", utsm, off)[0]
+        if w == wlStrVa or (w & 0xFFFF4000) == 0xE92D4000:
+            wlEnd = off
+            break
+
+    isWlOff = isWlVa - vaToOff
+    blOff = verifyBlVa - vaToOff
+    origIsWl, origIsWlRet = struct.unpack_from("<II", utsm, isWlOff)
+    if origIsWl != 0xE3A00000 or origIsWlRet != 0xE12FFF1E:
+        raise ValueError("bad wl flag stub")
+    origBl = struct.unpack_from("<I", utsm, blOff)[0]
+    origWl = struct.unpack_from("<I", utsm, wlOff)[0]
+
+    return {
+        "isWlOff": isWlOff,
+        "blOff": blOff,
+        "wlOff": wlOff,
+        "blSpace": wlOff - blOff,
+        "wlSpace": wlEnd - wlOff,
+        "verifyBlVa": verifyBlVa,
+        "verifyWlVa": verifyWlVa,
+        "origIsWl": origIsWl,
+        "origBl": origBl,
+        "origWl": origWl,
+    }
+
+
+def emitMovImm32(reg, val):
+    lo = val & 0xFFFF
+    hi = (val >> 16) & 0xFFFF
+    if hi:
+        return f"mov {reg}, #0x{lo:x}\n    movk {reg}, #0x{hi:x}, lsl #16"
+    return f"mov {reg}, #0x{lo:x}"
+
+
+def writeAtomic(path, data):
+    outDir = os.path.dirname(os.path.abspath(path))
+    os.makedirs(outDir, exist_ok=True)
+    fd, tmpPath = tempfile.mkstemp(dir=outDir)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmpPath, path)
+    except Exception:
+        try:
+            os.unlink(tmpPath)
+        except OSError:
+            pass
+        raise
+
+
+def buildSoterGuard(raw, denyTas, soterOutDir, soterBase, modId, modName, tcRoot):
+    sbootCode, metaRel, soterImg = extractSbootAndSoter(raw)
+    caveRel, caveLen = findNopCave(sbootCode, metaRel, 1024)
+    hookRel, targetRel = findSbootHookSite(sbootCode, metaRel)
+    utsmOff, utsm = findSoterModule(soterImg, "uTSecManager")
+    gates = findUtsmGates(utsm)
+
+    wlData = bytearray(struct.pack("<IIII", 0xE3A00000, 0xE12FFF1E, 0xE320F000, 0xE320F000))
+    for uhex in denyTas:
+        wlData += uuid.UUID(hex=uhex).bytes_le
+    if len(wlData) > gates["blSpace"] or (len(wlData) & 3) != 0:
+        raise ValueError(f"ta table overflow {len(wlData)}/{gates['blSpace']}")
+
+    tblVa = gates["verifyBlVa"] + 16
+    pcDelta = (gates["verifyWlVa"] + 0x28 + 8) - tblVa
+    if pcDelta <= 0:
+        raise ValueError("bad pc delta")
+
+    gcc64 = findTool(tcRoot, "aarch64-linux-android-gcc")
+    oc64 = findTool(tcRoot, "aarch64-linux-android-objcopy")
+    gcc32 = findTool(tcRoot, "arm-linux-androideabi-gcc")
+    oc32 = findTool(tcRoot, "arm-linux-androideabi-objcopy")
+
+    with tempfile.TemporaryDirectory() as td:
+        wlDataPath = os.path.join(td, "wlData.bin")
+        wlCodeS = os.path.join(td, "wlCode.S")
+        wlCodeO = os.path.join(td, "wlCode.o")
+        wlCodeBin = os.path.join(td, "wlCode.bin")
+        hookS = os.path.join(td, "hook.S")
+        hookO = os.path.join(td, "hook.o")
+        hookBin = os.path.join(td, "hook.bin")
+
+        with open(wlDataPath, "wb") as f:
+            f.write(wlData)
+
+        wlCodeSrc = "\n".join([
+            ".arm",
+            ".syntax unified",
+            ".text",
+            ".global _start",
+            "_start:",
+            "    ldrb r3, [r0, #4]",
+            "    cmp r3, #0",
+            "    moveq r0, #3",
+            "    bxeq lr",
+            "    ldr r3, [r0, #0x5c]",
+            "    cmp r3, #2",
+            "    movne r0, #0",
+            "    bxne lr",
+            "    push {r4, r5}",
+            "    add r0, r0, #0x1c",
+            f"    sub r1, pc, #0x{pcDelta:x}",
+            f"    mov r2, #{len(denyTas)}",
+            "outerLoop:",
+            "    mov r3, #0",
+            "innerLoop:",
+            "    ldrb r4, [r0, r3]",
+            "    ldrb r5, [r1, r3]",
+            "    cmp r4, r5",
+            "    bne nextUuid",
+            "    add r3, r3, #1",
+            "    cmp r3, #16",
+            "    bne innerLoop",
+            "    pop {r4, r5}",
+            "    mov r0, #7",
+            "    bx lr",
+            "nextUuid:",
+            "    add r1, r1, #16",
+            "    subs r2, r2, #1",
+            "    bne outerLoop",
+            "    pop {r4, r5}",
+            "    mov r0, #0",
+            "    bx lr",
+            "",
+        ])
+        with open(wlCodeS, "w", encoding="utf-8") as f:
+            f.write(wlCodeSrc)
+        subprocess.check_call([gcc32, "-c", wlCodeS, "-o", wlCodeO])
+        subprocess.check_call([oc32, "-O", "binary", wlCodeO, wlCodeBin])
+        with open(wlCodeBin, "rb") as f:
+            wlCode = f.read()
+        if len(wlCode) > gates["wlSpace"] or (len(wlCode) & 3) != 0:
+            raise ValueError(f"wl code overflow {len(wlCode)}/{gates['wlSpace']}")
+
+        subInsn = struct.unpack_from("<I", wlCode, 0x28)[0]
+        if (subInsn & 0xFFFFF000) != 0xE24F1000:
+            raise ValueError(f"bad adr insn 0x{subInsn:08x}")
+        rot = ((subInsn >> 8) & 0xF) * 2
+        imm8 = subInsn & 0xFF
+        decodedImm = ((imm8 >> rot) | (imm8 << (32 - rot))) & 0xFFFFFFFF
+        if ((gates["verifyWlVa"] + 0x28 + 8 - decodedImm) & 0xFFFFFFFF) != tblVa:
+            raise ValueError("bad adr target")
+
+        flushStart = min(gates["isWlOff"], gates["blOff"]) & ~0x3F
+        flushEnd = (max(gates["isWlOff"] + 4, gates["wlOff"] + len(wlCode)) + 0x3F) & ~0x3F
+        flushLen = flushEnd - flushStart
+
+        hookSrc = "\n".join([
+            ".text",
+            ".global _start",
+            "_start:",
+            "    stp x0, x1, [sp, #-64]!",
+            "    stp x2, x3, [sp, #16]",
+            "    stp x4, x5, [sp, #32]",
+            "    stp x6, x30, [sp, #48]",
+            f"    {emitMovImm32('x1', utsmOff)}",
+            "    add x1, x0, x1",
+            "    ldr w2, [x1]",
+            f"    {emitMovImm32('w3', 0x464C457F)}",
+            "    cmp w2, w3",
+            "    b.ne done",
+            f"    {emitMovImm32('w4', gates['isWlOff'])}",
+            "    ldr w2, [x1, x4]",
+            f"    {emitMovImm32('w3', gates['origIsWl'])}",
+            "    cmp w2, w3",
+            "    b.ne done",
+            f"    {emitMovImm32('w4', gates['blOff'])}",
+            "    ldr w2, [x1, x4]",
+            f"    {emitMovImm32('w3', gates['origBl'])}",
+            "    cmp w2, w3",
+            "    b.ne done",
+            f"    {emitMovImm32('w4', gates['wlOff'])}",
+            "    ldr w2, [x1, x4]",
+            f"    {emitMovImm32('w3', gates['origWl'])}",
+            "    cmp w2, w3",
+            "    b.ne done",
+            f"    {emitMovImm32('w4', gates['isWlOff'])}",
+            f"    {emitMovImm32('w3', 0xE3A00001)}",
+            "    str w3, [x1, x4]",
+            "    adr x2, wlData",
+            f"    {emitMovImm32('w4', gates['blOff'])}",
+            "    add x3, x1, x4",
+            f"    mov w5, #{len(wlData) // 4}",
+            "1:",
+            "    ldr w6, [x2], #4",
+            "    str w6, [x3], #4",
+            "    subs w5, w5, #1",
+            "    b.ne 1b",
+            "    adr x2, wlCode",
+            f"    {emitMovImm32('w4', gates['wlOff'])}",
+            "    add x3, x1, x4",
+            f"    mov w5, #{len(wlCode) // 4}",
+            "2:",
+            "    ldr w6, [x2], #4",
+            "    str w6, [x3], #4",
+            "    subs w5, w5, #1",
+            "    b.ne 2b",
+            f"    {emitMovImm32('w4', flushStart)}",
+            "    add x2, x1, x4",
+            f"    {emitMovImm32('w5', flushLen)}",
+            "    add x3, x2, x5",
+            "3:",
+            "    dc cvau, x2",
+            "    add x2, x2, #64",
+            "    cmp x2, x3",
+            "    b.lo 3b",
+            "    dsb ish",
+            "    ic iallu",
+            "    dsb ish",
+            "    isb",
+            "done:",
+            "    ldp x6, x30, [sp, #48]",
+            "    ldp x4, x5, [sp, #32]",
+            "    ldp x2, x3, [sp, #16]",
+            "    ldp x0, x1, [sp], #64",
+            "    nop",
+            ".align 2",
+            "wlData:",
+            f'    .incbin "{wlDataPath}"',
+            ".align 2",
+            "wlCode:",
+            f'    .incbin "{wlCodeBin}"',
+            "",
+        ])
+        with open(hookS, "w", encoding="utf-8") as f:
+            f.write(hookSrc)
+        subprocess.check_call([gcc64, "-c", hookS, "-o", hookO])
+        subprocess.check_call([oc64, "-O", "binary", hookO, hookBin])
+        with open(hookBin, "rb") as f:
+            hook = bytearray(f.read())
+
+    codeEnd = len(hook) - len(wlCode) - len(wlData)
+    nopOffsets = [o for o in range(0, codeEnd, 4) if struct.unpack_from("<I", hook, o)[0] == 0xD503201F]
+    if len(nopOffsets) != 1:
+        raise ValueError(f"bad nop count={len(nopOffsets)}")
+    bOff = nopOffsets[0]
+    hook[bOff:bOff + 4] = encodeBranch(caveRel + bOff, targetRel)
+    if len(hook) > caveLen:
+        raise ValueError(f"cave overflow {len(hook)}/{caveLen}")
+    blBytes = encodeBl(hookRel, caveRel)
+
+    hookPath = os.path.join(soterOutDir, "hook.bin")
+    tomlPath = os.path.join(soterOutDir, "module.toml")
+    tomlLines = [
+        f'id = "{modId}"',
+        f'name = "{modName}"',
+        "enabled = true",
+        "",
+        "[[dram]]",
+        f"addr = 0x{soterBase + caveRel:08x}",
+        'file = "hook.bin"',
+        "",
+        "[[dram]]",
+        f"addr = 0x{soterBase + hookRel:08x}",
+        f'write = "{blBytes.hex()}"',
+        "",
+    ]
+    writeAtomic(hookPath, bytes(hook))
+    writeAtomic(tomlPath, "\n".join(tomlLines).encode("utf-8"))
+    print(f"soterOut={soterOutDir} denyTas={len(denyTas)} cave=0x{soterBase + caveRel:08x} hook=0x{soterBase + hookRel:08x} hookLen={len(hook)}/{caveLen}")
 
 
 def cmdAudit(args):
@@ -350,7 +895,7 @@ def cmdBuild(args):
         raw = f.read()
     code = raw[args.codeOff:args.codeOff + args.codeLen]
     sites = scanDispatchSites(code, args.baseVa)
-    defaultAction, rules = loadPolicy(args.policy)
+    defaultAction, rules, denyTas = loadPolicy(args.policy)
 
     patchOwners = {}
     for s in sites:
@@ -396,12 +941,15 @@ def cmdBuild(args):
         lines.append(f'write = "{data.hex()}"')
         lines.append("")
 
-    outDir = os.path.dirname(os.path.abspath(args.out))
-    if outDir:
-        os.makedirs(outDir, exist_ok=True)
-    with open(args.out, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+    writeAtomic(args.out, "\n".join(lines).encode("utf-8"))
     print(f"out={args.out} rawPatches={len(records)} dramRecords={len(merged)}")
+
+    if args.soterOut:
+        if not denyTas:
+            raise ValueError("empty denyTa")
+        buildSoterGuard(raw, denyTas, args.soterOut, args.soterBase, args.soterModId, args.soterModName, args.tcRoot)
+    elif denyTas:
+        print("soterSkipped=noOut")
 
 
 def runAdb(adbBin, shellCmd):
@@ -455,6 +1003,11 @@ def main():
     pBuild.add_argument("--out", required=True)
     pBuild.add_argument("--mod-id", dest="modId", default="60-tee-guard")
     pBuild.add_argument("--mod-name", dest="modName", default="TEE Guard")
+    pBuild.add_argument("--soter-out", dest="soterOut", default="")
+    pBuild.add_argument("--soter-base", dest="soterBase", type=lambda x: int(x, 0), default=0x70000000)
+    pBuild.add_argument("--soter-mod-id", dest="soterModId", default="70-soter-guard")
+    pBuild.add_argument("--soter-mod-name", dest="soterModName", default="Soter TA Guard")
+    pBuild.add_argument("--tc-root", dest="tcRoot", default="")
     pBuild.set_defaults(func=cmdBuild)
 
     pProbe = sub.add_parser("probe")
